@@ -1,0 +1,455 @@
+import argparse, csv, os, sys, h5py, gymnasium as gym
+import numpy as np
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import DataLoader, TensorDataset
+from gymnasium.wrappers import AtariPreprocessing, FrameStack
+from tqdm import tqdm
+
+class ActorCritic(nn.Module):
+    def __init__(self, in_ch: int, n_actions: int):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_ch, 32, 8, 4), nn.ReLU(),
+            nn.Conv2d(32, 64, 4, 2),   nn.ReLU(),
+            nn.Conv2d(64, 64, 3, 1),   nn.ReLU(),
+        )
+        with torch.no_grad():
+            dummy = torch.zeros(1, in_ch, 84, 84)
+            conv_out = int(np.prod(self.conv(dummy).shape[1:]))
+        self.fc = nn.Sequential(
+            nn.Flatten(), 
+            nn.Linear(conv_out, 512), nn.ReLU(),
+            nn.Dropout(0.1)  # Helps prevent overfitting
+        )
+        self.pi = nn.Linear(512, n_actions)
+        self.v  = nn.Linear(512, 1)
+
+    def forward(self, x):
+        x = x.float() / 255.0
+        x = self.fc(self.conv(x))
+        return self.pi(x), self.v(x).squeeze(-1)
+
+
+def random_crop(x, padding=4):
+    """Apply random crop data augmentation to batch of observations."""
+    b, c, h, w = x.shape
+    padded = F.pad(x, (padding, padding, padding, padding), mode='constant', value=0)
+    crops = []
+    for i in range(b):
+        top = np.random.randint(0, padding * 2)
+        left = np.random.randint(0, padding * 2)
+        crops.append(padded[i:i+1, :, top:top+h, left:left+w])
+    return torch.cat(crops, dim=0)
+
+def to_chw(arr: np.ndarray) -> np.ndarray:
+    """Convert NHWC/HWC/HW to NCHW/CHW."""
+    if arr.ndim == 4:
+        return arr if arr.shape[1] in (1, 4) else arr.transpose(0, 3, 1, 2)
+    if arr.ndim == 3:
+        if arr.shape[0] in (1, 4):
+            return arr
+        if arr.shape[2] in (1, 4):
+            return arr.transpose(2, 0, 1)
+        return arr[None, ...]
+    if arr.ndim == 2:
+        return arr[None, None, ...]
+    raise ValueError(f"Unexpected obs shape {arr.shape}")
+
+
+def preprocess_obs(np_obs) -> torch.Tensor:
+    return torch.from_numpy(to_chw(np_obs))
+
+
+def discount_cumsum(rew, done, gamma):
+    out, csum = np.zeros_like(rew), 0.0
+    for i in reversed(range(len(rew))):
+        csum = rew[i] + gamma * csum * (1.0 - done[i])
+        out[i] = csum
+    return out
+
+
+def behaviour_cloning(net, opt, obs, act, bs, epochs, device):
+    ce = nn.CrossEntropyLoss()
+    loader = DataLoader(TensorDataset(obs, act), bs, shuffle=True, drop_last=True)
+    net.train()
+    for ep in range(1, epochs + 1):
+        tot = 0.0
+        for o, a in loader:
+            o, a = o.to(device), a.to(device)
+            loss = ce(net(o)[0], a)
+            opt.zero_grad(set_to_none=True)
+            loss.backward(); opt.step()
+            tot += loss.item() * len(o)
+        print(f"[BC] epoch {ep}/{epochs} | loss {tot/len(obs):.4f}")
+
+
+def awbc_update(net, opt, obs, act, ret, adv, 
+                beta=0.05, grad_clip=0.5, device="cuda"):
+    """Advantage-Weighted Behavior Cloning - focuses learning on high-advantage actions"""
+    # Move data to device
+    obs_t = obs.to(device)
+    act_t = act.to(device)
+    adv_t = adv.to(device)
+    
+    # Data augmentation with 50% probability
+    if np.random.random() < 0.5:
+        obs_t = random_crop(obs_t)
+    
+    # Compute logits
+    logits, values = net(obs_t)
+    
+    # Compute advantage weights with temperature
+    weights = torch.exp(adv_t / beta)
+    weights = torch.clamp(weights, 0.1, 10.0)  # Prevent extreme weights
+    weights = weights / weights.sum()
+    
+    # Compute weighted cross-entropy loss
+    ce_loss = F.cross_entropy(logits, act_t, reduction='none')
+    policy_loss = (ce_loss * weights).sum()
+    
+    # Value loss
+    value_loss = F.mse_loss(values, ret.to(device))
+    
+    # Combined loss with value function
+    loss = policy_loss + 0.5 * value_loss
+    
+    # Optimize
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    if grad_clip > 0:
+        nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
+    opt.step()
+    
+    return loss.item()
+
+
+def weighted_bc_ppo_update(net, opt, obs, act, old_lp, ret, adv,
+                        clip, vf_coef, ent_coef, gd_epochs, mb_size,
+                        grad_clip, device, bc_coef=2.0, adv_weight=10.0):
+    """PPO with advantage-weighted BC regularization (inspired by TD3+BC)"""
+    dataset = TensorDataset(obs, act, old_lp, ret, adv)
+    loader = DataLoader(dataset, batch_size=mb_size, shuffle=True, drop_last=True)
+    
+    for _ in range(gd_epochs):
+        for o, a, olp, r, ad in loader:
+            o, a, olp, r, ad = [t.to(device) for t in (o, a, olp, r, ad)]
+            
+            if np.random.random() < 0.3:
+                o = random_crop(o)
+            
+            logits, v = net(o)
+            if not torch.isfinite(logits).all() or not torch.isfinite(v).all():
+                continue 
+                
+            dist = torch.distributions.Categorical(logits=logits)
+            
+            normalized_adv = (ad - ad.mean()) / (ad.std() + 1e-8)  
+            weights = torch.exp(normalized_adv / adv_weight)
+            weights = torch.clamp(weights, 0.1, 10.0)  
+            weights = weights / weights.sum()
+            
+            bc_logprobs = F.log_softmax(logits, dim=1)
+            bc_selected_logprobs = bc_logprobs.gather(1, a.unsqueeze(1)).squeeze(1)
+            bc_loss = -(weights * bc_selected_logprobs).sum()
+            
+            vf_loss = F.mse_loss(v, r)
+            
+            loss = vf_coef * vf_loss + bc_coef * bc_loss - ent_coef * dist.entropy().mean()
+            
+            if torch.isnan(loss) or torch.isinf(loss):
+                continue
+            
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
+            opt.step()
+
+
+def ppo_update(net, opt, obs, act, old_lp, ret, adv,
+               clip, vf_coef, ent_coef, gd_epochs, mb_size,
+               grad_clip, device, kl_coef=2.0, bc_coef=1.0):
+    """Standard PPO update with KL and BC regularization"""
+    dataset = TensorDataset(obs, act, old_lp, ret, adv)
+    loader = DataLoader(dataset, batch_size=mb_size, shuffle=True, drop_last=True)
+    for _ in range(gd_epochs):
+        for o, a, olp, r, ad in loader:
+            o, a, olp, r, ad = [t.to(device) for t in (o, a, olp, r, ad)]
+
+            logits, v = net(o)
+            if not torch.isfinite(logits).all() or not torch.isfinite(v).all():
+                continue  # skip corrupt batch
+
+            dist = torch.distributions.Categorical(logits=logits)
+            lp = dist.log_prob(a)
+            ratio = torch.exp(lp - olp)
+            if not torch.isfinite(ratio).all():
+                continue
+
+            obj1 = ratio * ad
+            obj2 = torch.clamp(ratio, 1 - clip, 1 + clip) * ad
+            # Standard PPO objective
+            loss_pi = -torch.min(obj1, obj2).mean()
+            
+            # Value loss
+            loss_v = F.mse_loss(v, r)
+            
+            # Behavior cloning loss to stay close to dataset policy
+            bc_loss = F.cross_entropy(logits, a)
+            
+            # KL divergence term to prevent policy deviation
+            kl_div = (torch.exp(lp) * (lp - olp)).mean()
+            
+            # Combined loss
+            loss = loss_pi + vf_coef * loss_v + kl_coef * kl_div + bc_coef * bc_loss - ent_coef * dist.entropy().mean()
+            
+            if torch.isnan(loss) or torch.isinf(loss):
+                continue
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
+            opt.step()
+
+
+def evaluate_policy(net, env, device, n_episodes=3):
+    net.eval()
+    total_reward = 0.0
+    for _ in range(n_episodes):
+        obs, _ = env.reset()
+        done = False
+        while not done:
+            tensor = preprocess_obs(np.asarray(obs)).unsqueeze(0).to(device)
+            with torch.no_grad():
+                act = torch.argmax(net(tensor)[0]).item()
+            obs, r, term, trunc, _ = env.step(act)
+            total_reward += r
+            done = term or trunc
+    return total_reward / n_episodes
+
+def main():
+    pa = argparse.ArgumentParser()
+    pa.add_argument('--dataset', required=True)
+    pa.add_argument('--epochs', type=int, default=30)
+    pa.add_argument('--bc_epochs', type=int, default=15)  
+    pa.add_argument('--batch_size', type=int, default=4096) 
+    pa.add_argument('--ppo_mb', type=int, default=256)
+    pa.add_argument('--algorithm', type=str, choices=['ppo', 'awbc', 'weighted_bc_ppo'], default='weighted_bc_ppo',
+                    help='Algorithm to use: standard PPO, AWBC, or weighted BC-PPO (TD3+BC style)')
+    pa.add_argument('--weighted_bc_coef', type=float, default=2.0,
+                    help='Weight for behavior cloning term in weighted BC-PPO')
+    pa.add_argument('--adv_weight', type=float, default=10.0,
+                    help='Temperature for advantage weighting in weighted BC-PPO')
+    pa.add_argument('--awbc_batches', type=int, default=100,
+                    help='Number of updates per epoch for AWBC')
+    pa.add_argument('--awbc_beta', type=float, default=0.05,
+                    help='Temperature parameter for advantage weighting')
+    pa.add_argument('--ppo_gd', type=int, default=4,
+                    help='Number of PPO gradient steps per epoch')
+    pa.add_argument('--clip', type=float, default=0.1)  
+    pa.add_argument('--vf_coef', type=float, default=0.5)
+    pa.add_argument('--ent_coef', type=float, default=0.001) 
+    pa.add_argument('--gamma', type=float, default=0.99)
+    pa.add_argument('--lam',   type=float, default=0.95)
+    pa.add_argument('--lr',    type=float, default=5e-5) 
+    pa.add_argument('--grad_clip', type=float, default=1.0)
+    pa.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    args = pa.parse_args()
+    device = torch.device(args.device)
+
+    base = gym.make("ALE/Pong-v5", frameskip=1,
+                    full_action_space=False, render_mode=None)
+    env = FrameStack(AtariPreprocessing(base, grayscale_obs=True,
+                                        scale_obs=True, frame_skip=1), 4)
+    n_actions = env.action_space.n
+
+    with h5py.File(args.dataset, 'r') as h5:
+        obs_np  = h5['observations'][:]
+        act_np  = h5['actions'][:].astype(np.int64)
+        rew_np  = h5['rewards'][:]
+        done_np = h5['terminals'][:].astype(bool)
+
+    if act_np.max()+1 != n_actions:
+        sys.exit(f"Dataset actions ({act_np.max()+1}) ≠ env actions ({n_actions})")
+
+    obs_t = preprocess_obs(obs_np)        
+    act_t = torch.from_numpy(act_np).long()
+    ret_t = torch.from_numpy(discount_cumsum(rew_np, done_np, args.gamma).astype(np.float32))
+
+    net = ActorCritic(obs_t.shape[1], n_actions).to(device)
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+
+    if args.bc_epochs:
+        behaviour_cloning(net, opt, obs_t, act_t,
+                          bs=args.ppo_mb, epochs=args.bc_epochs, device=device)
+
+    log_path = os.path.splitext(args.dataset)[0] + "_training_log.csv"
+    with open(log_path, 'w', newline='') as fcsv:
+        writer = csv.writer(fcsv); writer.writerow(['epoch', 'eval_return'])
+
+        best_return = float('-inf')
+        best_epoch = 0
+        
+        if args.algorithm == 'awbc':
+            print("Computing advantage estimates for dataset...")
+            net.eval()
+            with torch.no_grad():
+                loader = DataLoader(TensorDataset(obs_t), batch_size=args.batch_size, shuffle=False)
+                values = []
+                for o_b in tqdm(loader, desc="Computing values"):
+                    values.append(net(o_b[0].to(device))[1].cpu())
+                val_t = torch.cat(values)
+            
+            adv_t = ret_t - val_t
+            adv_t = (adv_t - adv_t.mean()) / (adv_t.std() + 1e-8)
+            adv_t = torch.clamp(adv_t, -10.0, 10.0)  
+        
+        for ep in range(1, args.epochs + 1):
+            if args.algorithm == 'weighted_bc_ppo':
+                print(f"Training with Weighted BC-PPO for epoch {ep}/{args.epochs}...")
+                
+                net.eval()
+                v_list = []
+                loader = DataLoader(TensorDataset(obs_t), batch_size=args.batch_size, shuffle=False)
+                
+                print(f"Computing values for epoch {ep}/{args.epochs}...")
+                with torch.no_grad():
+                    for o_b in tqdm(loader, desc="Computing values", ncols=80):
+                        o_device = o_b[0].to(device, non_blocking=True)
+                        _, v = net(o_device)
+                        v_list.append(v.cpu())
+                        torch.cuda.empty_cache() if device.type == 'cuda' else None
+                    
+                val_t = torch.cat(v_list)
+                
+                adv_t = ret_t - val_t
+                adv_t = (adv_t - adv_t.mean()) / (adv_t.std() + 1e-8)
+                adv_t = torch.clamp(adv_t, -10.0, 10.0) 
+                
+                old_lp = torch.zeros_like(act_t, dtype=torch.float32)
+                
+                net.train()
+                weighted_bc_ppo_update(
+                    net, opt, obs_t, act_t, old_lp, ret_t, adv_t,
+                    clip=args.clip, vf_coef=args.vf_coef, ent_coef=args.ent_coef,
+                    gd_epochs=args.ppo_gd, mb_size=args.ppo_mb,
+                    grad_clip=args.grad_clip, device=device,
+                    bc_coef=args.weighted_bc_coef, adv_weight=args.adv_weight
+                )
+                mean_loss = 0.0 
+                
+            elif args.algorithm == 'awbc':
+                print(f"Training with AWBC for epoch {ep}/{args.epochs}...")
+                net.train()
+                epoch_losses = []
+                
+                indices = np.random.permutation(len(obs_t))
+                
+                for _ in tqdm(range(args.awbc_batches), desc="AWBC updates"):
+                    batch_indices = np.random.choice(indices, size=args.ppo_mb)
+                    batch_obs = obs_t[batch_indices]
+                    batch_act = act_t[batch_indices]
+                    batch_ret = ret_t[batch_indices]
+                    batch_adv = adv_t[batch_indices]
+                    
+                    loss = awbc_update(
+                        net, opt, batch_obs, batch_act, batch_ret, batch_adv,
+                        beta=args.awbc_beta, grad_clip=args.grad_clip, device=device
+                    )
+                    epoch_losses.append(loss)
+                
+                mean_loss = np.mean(epoch_losses)
+                
+            else:  
+                net.eval()
+                olp_list, v_list = [], []
+                loader = DataLoader(TensorDataset(obs_t, act_t),
+                                    batch_size=args.batch_size, shuffle=False)
+                
+                print(f"Computing log-probs & values for epoch {ep}/{args.epochs}...")
+                with torch.no_grad():
+                    for o_b, a_b in tqdm(loader, desc="Data processing", ncols=80):
+                        o_device = o_b.to(device, non_blocking=True)
+                        a_device = a_b.to(device, non_blocking=True)
+                        
+                        logits, v = net(o_device)
+                        scaled_logits = logits / 1.5  
+                        dist = torch.distributions.Categorical(logits=scaled_logits)
+                        olp_list.append(dist.log_prob(a_device).cpu())
+                        v_list.append(v.cpu())
+                        
+                        torch.cuda.empty_cache() if device.type == 'cuda' else None
+                    
+                old_lp = torch.cat(olp_list)
+                val_t  = torch.cat(v_list)
+
+                adv_t = (ret_t - val_t)
+                adv_t = (adv_t - adv_t.mean()) / (adv_t.std() + 1e-8)
+                adv_t = torch.clamp(adv_t, -10.0, 10.0) 
+
+                net.train()
+                ppo_update(net, opt, obs_t, act_t, old_lp, ret_t, adv_t,
+                           clip=args.clip, vf_coef=args.vf_coef, ent_coef=args.ent_coef,
+                           gd_epochs=args.ppo_gd, mb_size=args.ppo_mb,
+                           grad_clip=args.grad_clip, device=device,
+                           kl_coef=2.0, bc_coef=1.0)
+                mean_loss = 0.0  
+            
+            scheduler.step()
+
+            net.eval()
+            n_eval_episodes = 5
+            total_ret = 0.0
+            
+            for _ in range(n_eval_episodes):
+                obs, _ = env.reset(); ep_ret, done = 0.0, False
+                while not done:
+                    tensor = preprocess_obs(np.asarray(obs)).unsqueeze(0).to(device)
+                    with torch.no_grad():
+                        logits, _ = net(tensor)
+                        probs = F.softmax(logits, dim=1)
+                        
+                        
+                        if np.random.random() < 0.05:  
+                            act = env.action_space.sample()
+                        else:
+                            act = torch.argmax(probs).item()
+                    obs, r, term, trunc, _ = env.step(act)
+                    ep_ret += r; done = term or trunc
+                total_ret += ep_ret
+            
+            ep_ret = total_ret / n_eval_episodes
+
+            if ep_ret > best_return:
+                best_return = ep_ret
+                best_epoch = ep
+                torch.save(net.state_dict(), os.path.splitext(args.dataset)[0] + "_best_ppo.pt")
+                if args.algorithm == 'awbc':
+                    print(f"Epoch {ep:03d}/{args.epochs} | eval return {ep_ret:5.1f} | loss {mean_loss:.4f} | NEW BEST!")
+                else:
+                    print(f"Epoch {ep:03d}/{args.epochs} | eval return {ep_ret:5.1f} | NEW BEST!")
+            else:
+                if args.algorithm == 'awbc':
+                    print(f"Epoch {ep:03d}/{args.epochs} | eval return {ep_ret:5.1f} | loss {mean_loss:.4f} | Best: {best_return:.1f} (ep {best_epoch})")
+                else:
+                    print(f"Epoch {ep:03d}/{args.epochs} | eval return {ep_ret:5.1f} | Best: {best_return:.1f} (ep {best_epoch})")
+            
+            writer.writerow([ep, ep_ret]); fcsv.flush()
+            
+            if ep_ret > 15:
+                confirm_return = evaluate_policy(net, env, device, n_episodes=5)
+                print(f"Confirmation evaluation: {confirm_return:.1f}")
+                if confirm_return > 18: 
+                    print(f"Early stopping at epoch {ep} with return {confirm_return:.1f}")
+                    break
+
+    env.close()
+    ckpt_path = os.path.splitext(args.dataset)[0] + "_ppo.pt"
+    torch.save(net.state_dict(), ckpt_path)
+    print(f"✓ finished - model → {ckpt_path}\n✓ log → {log_path}")
+
+
+if __name__ == "__main__":
+    main()
+

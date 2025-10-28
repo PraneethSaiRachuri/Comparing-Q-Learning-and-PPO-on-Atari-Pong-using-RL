@@ -1,0 +1,23 @@
+# Core RL libraries
+torch>=2.0.0          # PyTorch (CPU-only on Mac)
+stable-baselines3>=2.0.0
+d3rlpy>=2.0.0
+
+# Hugging Face integration for SB3 (model hub)
+huggingface-sb3>=3.0
+huggingface-hub>=0.16.4
+
+# Gymnasium with Atari support (Pong environment)
+gymnasium[atari,accept-rom-license]==0.29.1
+
+# Dataset and data processing
+tensorflow-datasets==4.9.2
+tqdm>=4.64.0
+
+# Evaluation and plotting
+pandas>=1.3.0
+matplotlib>=3.5.0
+seaborn>=0.11.2
+
+# Basic dependencies
+numpy>=1.21.0
